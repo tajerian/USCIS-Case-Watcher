@@ -25,6 +25,8 @@ from pathlib import Path
 
 from dotenv import dotenv_values
 
+from uscis_codes import describe_event, describe_notice
+
 APP_DIR = Path(__file__).resolve().parent
 ENV_FILE = APP_DIR / ".env"
 WATCHER = APP_DIR / "uscis_watch.py"
@@ -389,7 +391,8 @@ def overview():
             "submissionDate": data.get("submissionDate"), "updatedAtTimestamp": data.get("updatedAtTimestamp"),
             "closed": data.get("closed"), "actionRequired": data.get("actionRequired"),
             "latestNotice": notices[-1] if notices else None,
-            "latestEvent": events[-1] if events else None,
+            "latestEvent": dict(events[-1], meaning=describe_event(events[-1].get("eventCode"))["title"],
+                                explain=describe_event(events[-1].get("eventCode"))["explain"]) if events else None,
             "counts": {k: len(data.get(k) or []) for k in
                        ("notices", "events", "evidenceRequests", "documents")},
         })
@@ -414,14 +417,17 @@ def timeline():
         data = load_json(f)
         forms[r] = data.get("formType") or r
         for e in data.get("events") or []:
+            ev = describe_event(e.get("eventCode"))
+            src = {"official": "official code", "community": "not official – community-reported"}.get(ev["source"], "")
             items.append({"receipt": r, "kind": "event", "time": e.get("createdAtTimestamp") or e.get("eventTimestamp"),
-                          "title": f"Event {e.get('eventCode')}",
-                          "detail": f"event date {e.get('eventDateTime')}"})
+                          "title": ev["title"], "code": ev["code"], "codeSource": src, "tone": ev["tone"],
+                          "detail": ev["explain"]})
         for n in data.get("notices") or []:
+            nd = describe_notice(n.get("actionType"))
             items.append({"receipt": r, "kind": "notice", "time": n.get("generationDate"),
-                          "title": n.get("actionType") or "Notice",
+                          "title": n.get("actionType") or "Notice", "tone": nd["tone"],
                           "appointment": n.get("appointmentDateTime"),
-                          "detail": f"letter {n.get('letterId')}"})
+                          "detail": nd["explain"]})
     cl = d / "changes.jsonl"
     if cl.exists():
         for line in cl.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -434,9 +440,9 @@ def timeline():
             if c.get("type") == "start":
                 title, det = "Watcher started", "first snapshot saved"
             else:
-                ch = c.get("changes") or []
-                title = f"{len(ch)} change(s) detected"
-                det = "; ".join(x.split("\n")[0] for x in ch)[:400]
+                ch = [x.split("\n")[0] for x in c.get("changes") or []]
+                title = ch[0] if len(ch) == 1 else f"{len(ch)} changes detected"
+                det = "" if len(ch) == 1 else "; ".join(ch)[:400]
             items.append({"receipt": c["receipt"], "kind": "change", "time": c.get("time"),
                           "title": title, "detail": det})
     items = [i for i in items if i["time"]]

@@ -30,6 +30,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+import uscis_report as report
+
 SCRIPT_DIR = Path(__file__).resolve().parent
 ENV_FILE = SCRIPT_DIR / ".env"
 # Explicit path (no auto-search), file values win, and tolerate a Notepad BOM.
@@ -140,7 +142,8 @@ def wait_for_uscis_code(since_uid, timeout=CODE_TIMEOUT_S):
     raise RuntimeError("Timed out waiting for the USCIS verification email")
 
 
-def send_alert(subject, body):
+def send_alert(subject, body, html=None):
+    """Send an alert. `body` is plain text; `html` (optional) is the nicely formatted version."""
     if WATCHER_NAME:
         subject = f"[{WATCHER_NAME}] {subject}"
         body = f"Watcher: {WATCHER_NAME}\n\n{body}"
@@ -149,6 +152,8 @@ def send_alert(subject, body):
     msg["To"] = ALERT_TO
     msg["Subject"] = subject
     msg.set_content(body)
+    if html:
+        msg.add_alternative(html, subtype="html")
     with smtplib.SMTP_SSL("smtp.gmail.com", 465) as s:
         s.login(GMAIL_ADDRESS, GMAIL_APP_PASSWORD)
         s.send_message(msg)
@@ -441,55 +446,6 @@ def fetch_all(page):
     return out
 
 
-# ===================================================================== diff
-def diff(old, new, path=""):
-    out = []
-    if isinstance(old, dict) and isinstance(new, dict):
-        for k in sorted(set(old) | set(new)):
-            p = f"{path}.{k}" if path else k
-            if k not in old:
-                out.append(f"+ {p}: {json.dumps(new[k], ensure_ascii=False)}")
-            elif k not in new:
-                out.append(f"- {p}: {json.dumps(old[k], ensure_ascii=False)}")
-            else:
-                out += diff(old[k], new[k], p)
-    elif isinstance(old, list) and isinstance(new, list):
-        if old != new:
-            for item in new:
-                if item not in old:
-                    out.append(f"+ {path}[]: {json.dumps(item, ensure_ascii=False, indent=2)}")
-            for item in old:
-                if item not in new:
-                    out.append(f"- {path}[]: {json.dumps(item, ensure_ascii=False, indent=2)}")
-    elif old != new:
-        out.append(f"~ {path}: {json.dumps(old, ensure_ascii=False)} -> {json.dumps(new, ensure_ascii=False)}")
-    return out
-
-
-def summary(data):
-    lines = [
-        f"Receipt:    {data.get('receiptNumber')}",
-        f"Form:       {data.get('formType')} – {data.get('formName')}",
-        f"Updated:    {local_time(data.get('updatedAtTimestamp'))}",
-        f"Closed:     {'yes' if data.get('closed') else 'no'}   Action required: {'YES' if data.get('actionRequired') else 'no'}",
-    ]
-    notices = sorted(data.get("notices") or [], key=lambda n: n.get("generationDate", ""), reverse=True)
-    if notices:
-        lines.append("\nNotices (newest first):")
-        for n in notices:
-            appt = f"  – appointment {local_time(n['appointmentDateTime'])}" if n.get("appointmentDateTime") else ""
-            lines.append(f"  {local_time(n.get('generationDate'))}  {n.get('actionType')}{appt}")
-    events = sorted(data.get("events") or [], key=lambda e: e.get("createdAtTimestamp", ""), reverse=True)
-    if events:
-        lines.append("\nEvents (newest first):")
-        for e in events:
-            lines.append(f"  {local_time(e.get('createdAtTimestamp'))}  code {e.get('eventCode')}  (event date {e.get('eventDateTime')})")
-    for key in ("evidenceRequests", "documents", "concurrentCases", "addendums"):
-        if data.get(key):
-            lines.append(f"\n{key}: {len(data[key])} item(s)")
-    return "\n".join(lines)
-
-
 # ===================================================================== main
 def check_once(browser):
     ctx_kwargs = {"storage_state": str(STATE_FILE)} if STATE_FILE.exists() else {}
@@ -518,42 +474,36 @@ def check_once(browser):
         context.close()
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    sep = "\n\n" + "=" * 50 + "\n\n"
-    new_cases, changed = [], []          # (receipt, form, text)
-    timeline = []                        # entries for data/changes.jsonl (the app's timeline)
+    new_cases, changed, unchanged = [], [], []     # report entries: {"data": ..., "items": [...]}
+    timeline = []                                  # entries for data/changes.jsonl (the app's timeline)
 
     for r, data in cases.items():
         form = data.get("formType") or "?"
         dump = json.dumps(data, indent=2, ensure_ascii=False)
-        lf = last_file(r)
-        if not lf.exists():
-            new_cases.append((r, form, f"{r} ({form}) – now watching. Current status:\n\n" + summary(data)))
+        old = load_json(last_file(r))
+        if old is None:
+            new_cases.append({"data": data, "items": []})
             timeline.append({"receipt": r, "form": form, "type": "start", "changes": []})
             (HISTORY_DIR / f"{r}_{stamp}.json").write_text(dump, encoding="utf-8")
             continue
-        raw = lf.read_bytes()
-        try:
-            old = json.loads(raw.decode("utf-8"))
-        except UnicodeDecodeError:          # saved by the older version with Windows encoding
-            old = json.loads(raw.decode("cp1252"))
-        changes = diff(old, data)
-        if not changes:
+        items = report.case_changes(old, data)
+        if not items:
             log.info("%s (%s): no change.", r, form)
+            unchanged.append(f"{form} {r}")
             continue
-        log.info("%s (%s): CHANGE DETECTED:\n%s", r, form, "\n".join(changes))
-        timeline.append({"receipt": r, "form": form, "type": "change", "changes": changes})
-        changed.append((r, form, f"{r} ({form}) – what changed:\n\n" + "\n".join(changes) +
-                        "\n\nCurrent status:\n\n" + summary(data)))
+        lines = report.change_lines(items)
+        log.info("%s (%s): CHANGE DETECTED:\n  %s", r, form, "\n  ".join(lines))
+        timeline.append({"receipt": r, "form": form, "type": "change", "changes": lines})
+        changed.append({"data": data, "items": items})
         (HISTORY_DIR / f"{r}_{stamp}.json").write_text(dump, encoding="utf-8")
 
+    checked = f"Checked {report.fmt_time(datetime.now(timezone.utc).isoformat())}"
     if changed:
-        others = [f"{r} ({f})" for r, f, _ in changed]
-        send_alert("USCIS case changed: " + ", ".join(others),
-                   sep.join(t for _, _, t in changed + new_cases) +
-                   "\n\nhttps://my.uscis.gov/account/applicant")
+        subject, text, html = report.render("change", changed + new_cases, WATCHER_NAME, checked, unchanged)
+        send_alert(subject, text, html)
     elif new_cases:
-        send_alert("USCIS watcher now watching: " + ", ".join(f"{r} ({f})" for r, f, _ in new_cases),
-                   sep.join(t for _, _, t in new_cases))
+        subject, text, html = report.render("start", new_cases, WATCHER_NAME, checked)
+        send_alert(subject, text, html)
 
     # Save only after the email went out, so a failed email means we alert again next time.
     for r, data in cases.items():
@@ -564,10 +514,21 @@ def check_once(browser):
             f.write(json.dumps({"time": now, **e}, ensure_ascii=False) + "\n")
 
     if changed:
-        return "Changed: " + ", ".join(f"{r} ({f})" for r, f, _ in changed)
+        return "Changed: " + ", ".join(f"{c['data'].get('formType')} ({c['items'][0]['title']})" for c in changed)
     if new_cases:
-        return "Started watching: " + ", ".join(f"{r} ({f})" for r, f, _ in new_cases)
+        return "Started watching: " + ", ".join(c["data"].get("formType") or "?" for c in new_cases)
     return "No change"
+
+
+def load_json(path):
+    """Read a saved case file (tolerates the Windows encoding older versions used). None if missing."""
+    if not path.exists():
+        return None
+    raw = path.read_bytes()
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except UnicodeDecodeError:
+        return json.loads(raw.decode("cp1252"))
 
 
 # ============================================================ status & lock
@@ -583,36 +544,25 @@ def local_time(iso):
 
 
 def test_email_content():
-    """Test email: proves sending works and includes the latest saved status, if any."""
-    sep = "\n\n" + "=" * 50 + "\n\n"
-    lines = ["If you can read this, alert emails work."]
+    """Test email: proves sending works and includes the latest saved status, if any.
+    Returns (subject, text, html)."""
     st = read_status()
+    status_line = ""
     if st.get("last_check"):
         result = "OK" if st.get("ok") else "FAILED"
-        lines.append(f"Last check: {local_time(st['last_check'])} – {result}: {st.get('message', '')}")
+        status_line = f"Last check: {local_time(st['last_check'])} – {result}: {st.get('message', '')}"
         if not st.get("ok") and st.get("last_success"):
-            lines.append(f"Last successful check: {local_time(st['last_success'])}")
-    parts, missing = [], []
+            status_line += f" · last successful check {local_time(st['last_success'])}"
+    cases, missing = [], []
     for r in RECEIPTS:
-        lf = last_file(r)
-        if not lf.exists():
+        data = load_json(last_file(r))
+        if data is None:
             missing.append(r)
-            continue
-        raw = lf.read_bytes()
-        try:
-            data = json.loads(raw.decode("utf-8"))
-        except UnicodeDecodeError:
-            data = json.loads(raw.decode("cp1252"))
-        parts.append(summary(data))
+        else:
+            cases.append({"data": data, "items": []})
     if missing:
-        lines.append("Not checked yet: " + ", ".join(missing))
-    if not parts:
-        lines.append("\nNo case status saved yet – run a check first (Check now in the app).")
-        return "USCIS watcher test", "\n".join(lines)
-    forms = ", ".join(p.splitlines()[1].split(":", 1)[1].split("–")[0].strip() for p in parts)
-    body = "\n".join(lines) + "\n\nLatest saved status:" + sep + sep.join(parts) + \
-        "\n\nhttps://my.uscis.gov/account/applicant"
-    return f"USCIS watcher test – latest status ({forms})", body
+        status_line += (" · " if status_line else "") + "Not checked yet: " + ", ".join(missing)
+    return report.render("test", cases, WATCHER_NAME, status_line)
 
 
 def read_status():
@@ -688,8 +638,8 @@ def main():
     )
 
     if args.test_email:
-        subject, body = test_email_content()
-        send_alert(subject, body)
+        subject, body, html = test_email_content()
+        send_alert(subject, body, html)
         return
 
     from playwright.sync_api import sync_playwright

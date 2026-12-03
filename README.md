@@ -20,7 +20,9 @@ browser lets you set everything up, see your cases, and follow a timeline.
 - **Several cases at once** – e.g. I-485 + I-765 – one sign-in checks them all
 - **Automatic sign-in** including the "Send Code to Email" verification step
   (ticks *Remember this browser*, so most checks don't need a code at all)
-- **Email alerts** listing exactly what changed, plus the current status of the case
+- **Readable email reports** – what changed in plain English (e.g. *FTA0 → Database checks received*),
+  highlighted when you may need to act, plus each case's history
+- **Every USCIS event code explained** – 487 official code names plus the commonly seen unofficial ones
 - **Timeline** of USCIS events, notices and every change the watcher caught
 - **Flexible schedule** – every N minutes, or *check points*: e.g. hourly
   6 AM–4 PM and every 3 hours the rest of the day
@@ -93,10 +95,41 @@ Make one copy of the folder per person – e.g. `USCIS Watcher\Jane` and
 Use a different Gmail account for each person if possible, so verification codes
 can never get mixed up when two copies sign in at the same moment.
 
+## What the codes mean
+
+myUSCIS records each step of a case as a short event code (`IAF`, `FTA0`, …). The watcher
+translates them using two sources, and always says which one a meaning comes from:
+
+- **Official** – USCIS's own short names for 487 case actions, from the USCIS status code list
+  published in the federal [NIEM](https://www.niem.gov/) data standard (screening domain).
+  For example `IAF` = *Receipt letter emailed*, `FTA0` = *Database checks received*,
+  `FNB` = *Fingerprints taken*, `IK` = *Request for additional evidence sent*, `LDA` = *Card produced*.
+- **Community-reported** – codes people see that are in **no** official list, such as `IMAG`
+  (reported with biometrics scheduling), `FTA1` (meaning disputed) and `H008` (usually seen with
+  approvals, but not always). These are labelled *not official* everywhere.
+
+No code is a decision – the case status and USCIS notices are the official record. The full
+list lives in `uscis_codes.py`; corrections and additions are welcome.
+
+| Common code | Meaning | Source |
+|---|---|---|
+| `IAF` | Case received – receipt emailed | official |
+| `IMAG` | Biometrics appointment scheduled | community |
+| `FNB` | Fingerprints taken | official |
+| `FTA0` | Database (background) checks received – often 2–3× right after biometrics | official |
+| `FTA1` | Further review – meaning unconfirmed | community |
+| `FJ` | Interview scheduled | official |
+| `IK` / `FBB` | Request for evidence sent / ordered | official |
+| `HA` | Your response was received | official |
+| `DA` / `IEE` | Approved – notice ordered / approval letter emailed | official |
+| `H008` | Internal update usually seen with approval – unconfirmed | community |
+| `LDA` / `LEA` | Card produced / card mailed | official |
+
 ## How it works
 
 | File | What it does |
 |---|---|
+| `uscis_codes.py`, `uscis_report.py` | The code dictionary and the email report builder. |
 | `uscis_watch.py` | The watcher. Signs in with a real (hidden) Chromium browser via Playwright, reads the verification code from Gmail over IMAP, calls the same case API the myUSCIS website uses, compares with the last saved copy, and emails changes over Gmail SMTP. |
 | `app.py`, `app.html` | The control panel: a tiny web server on `127.0.0.1` (your PC only) plus the page. It edits `.env`, runs checks, and creates/removes the Windows scheduled task. |
 | `Open USCIS Watcher.bat` | Starts the app (or just opens it if it's already running). |

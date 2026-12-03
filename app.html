@@ -145,7 +145,7 @@
   #chart .mk { cursor: pointer; }
   .tip { position: absolute; pointer-events: none; background: var(--surface-1); border: 1px solid var(--border);
          border-radius: 8px; padding: 8px 10px; font-size: 12.5px; box-shadow: 0 4px 16px rgba(0,0,0,.15);
-         max-width: 320px; display: none; z-index: 5; }
+         max-width: 380px; display: none; z-index: 5; }
   .tip b { display: block; margin-bottom: 2px; }
   table { width: 100%; border-collapse: collapse; font-size: 13px; }
   th { text-align: left; color: var(--text-secondary); font-weight: 600; padding: 8px 10px; border-bottom: 1px solid var(--border); }
@@ -326,7 +326,9 @@
   const $ = s => document.querySelector(s);
   const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const fmtDT = iso => iso ? new Date(iso).toLocaleString(undefined, { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" }) : "—";
-  const fmtD = iso => iso ? new Date(iso).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }) : "—";
+  // A plain date ("2026-11-17") is a calendar day, not midnight UTC – read it as local.
+  const toDate = iso => /^\d{4}-\d{2}-\d{2}$/.test(iso) ? new Date(+iso.slice(0, 4), +iso.slice(5, 7) - 1, +iso.slice(8, 10)) : new Date(iso);
+  const fmtD = iso => iso ? toDate(iso).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }) : "—";
   function ago(iso) {
     if (!iso) return "";
     const s = (Date.now() - new Date(iso)) / 1000;
@@ -402,7 +404,7 @@
     const n = c.latestNotice, ev = c.latestEvent;
     const notice = n ? `${esc(n.actionType)} <span class="muted">· ${fmtD(n.generationDate)}</span>` +
       (n.appointmentDateTime ? `<div>Appointment: <b>${fmtDT(n.appointmentDateTime)}</b></div>` : "") : '<span class="muted">none</span>';
-    const event = ev ? `<span class="mono">${esc(ev.eventCode)}</span> <span class="muted">· recorded ${fmtD(ev.createdAtTimestamp)}</span>` : '<span class="muted">none</span>';
+    const event = ev ? `<span title="${esc(ev.explain || "")}">${esc(ev.meaning || ev.eventCode)}</span> <span class="mono muted">${esc(ev.eventCode)}</span> <span class="muted">· ${fmtD(ev.createdAtTimestamp)}</span>` : '<span class="muted">none</span>';
     const action = c.actionRequired ? '<span class="flag bad">⚠ Action required</span>' : '<span class="flag good">✓ No action required</span>';
     return `<div class="card">
       <div class="case-head"><span class="case-form">${esc(c.formType)}</span><span class="mono muted">${esc(c.receiptNumber)}</span></div>
@@ -666,16 +668,27 @@
     });
     s += `<line x1="${x(now)}" x2="${x(now)}" y1="${T - 10}" y2="${H - B}" stroke="var(--text-muted)" stroke-dasharray="3 3"/>
           <text x="${x(now)}" y="${T - 14}" text-anchor="middle" style="font-size:11px">Today</text>`;
-    TL.items.forEach((it, idx) => {
-      const k = KINDS[it.kind], cx = x(+new Date(it.time)), cy = rowY(it.receipt) + k.lane;
-      s += `<g class="mk" data-i="${idx}" tabindex="0" aria-label="${esc(k.label + ": " + it.title + ", " + fmtDT(it.time))}">
-              <circle cx="${cx}" cy="${cy}" r="12" fill="transparent"/>${shapeSVG(k.shape, cx, cy, k.color)}</g>`;
+    // Entries that land on (almost) the same spot become one marker with a count.
+    const clusters = [];
+    TL.items.forEach(it => {
+      const cx = x(+new Date(it.time)), last = clusters[clusters.length - 1];
+      const same = clusters.find(c => c.receipt === it.receipt && c.kind === it.kind && Math.abs(c.cx - cx) < 10);
+      if (same) same.items.push(it); else clusters.push({ receipt: it.receipt, kind: it.kind, cx, items: [it] });
+    });
+    clusters.forEach((c, idx) => {
+      const k = KINDS[c.kind], cy = rowY(c.receipt) + k.lane, n = c.items.length, it = c.items[0];
+      const label = `${k.label}: ${n > 1 ? n + " × " : ""}${it.title}, ${fmtDT(it.time)}`;
+      s += `<g class="mk" data-i="${idx}" tabindex="0" aria-label="${esc(label)}">
+              <circle cx="${c.cx}" cy="${cy}" r="12" fill="transparent"/>${shapeSVG(k.shape, c.cx, cy, k.color)}
+              ${n > 1 ? `<text x="${c.cx + 10}" y="${cy + 4}" style="font-size:11px;font-weight:600;fill:var(--text-primary)">×${n}</text>` : ""}</g>`;
     });
     host.insertAdjacentHTML("beforeend", s + "</svg>");
     const show = (g) => {
-      const it = TL.items[+g.dataset.i], k = KINDS[it.kind];
-      tip.innerHTML = `<b>${esc(it.title)}</b><div class="muted">${esc(k.label)} · ${esc(it.receipt)}</div>
-                       <div>${fmtDT(it.time)}</div>${it.appointment ? `<div style="margin-top:4px">Appointment: <b>${fmtDT(it.appointment)}</b></div>` : ""}${it.detail ? `<div class="muted" style="margin-top:4px">${esc(it.detail)}</div>` : ""}`;
+      const c = clusters[+g.dataset.i], it = c.items[c.items.length - 1], k = KINDS[c.kind], n = c.items.length;
+      const titles = [...new Set(c.items.map(i => i.title))];
+      const times = n > 1 ? `<div>${c.items.map(i => fmtDT(i.time)).join("<br>")}</div>` : `<div>${fmtDT(it.time)}</div>`;
+      tip.innerHTML = `<b>${n > 1 && titles.length === 1 ? n + " × " : ""}${esc(titles.join(" / "))}</b><div class="muted">${it.code ? `<span class="mono">${esc(it.code)}</span> · ${esc(it.codeSource || "")} · ` : ""}${esc(k.label)} · ${esc(it.receipt)}</div>
+                       ${times}${it.appointment ? `<div style="margin-top:4px">Appointment: <b>${fmtDT(it.appointment)}</b></div>` : ""}${it.detail ? `<div class="muted" style="margin-top:4px">${esc(it.detail)}</div>` : ""}`;
       tip.style.display = "block";
       const hb = host.getBoundingClientRect(), gb = g.getBoundingClientRect();
       const z = (hb.width / host.offsetWidth) || 1;          // screen px per page px (app zoom)
@@ -691,12 +704,16 @@
   function drawTable() {
     if (!TL || !TL.items.length) { $("#tl-table").innerHTML = '<div class="empty">No entries yet.</div>'; return; }
     const forms = Object.fromEntries(TL.cases.map(c => [c.receipt, c.form]));
+    const seen = new Set();
     $("#tl-table").innerHTML = `<table><thead><tr><th>When</th><th>Case</th><th>Type</th><th>What</th></tr></thead><tbody>` +
-      [...TL.items].reverse().map(it => { const k = KINDS[it.kind]; return `<tr>
+      [...TL.items].reverse().map(it => { const k = KINDS[it.kind];
+        const key = it.code || it.title, firstSeen = !seen.has(key); seen.add(key);   // explain each code once
+        if (!firstSeen) it = { ...it, detail: "" };
+        return `<tr>
         <td style="white-space:nowrap">${fmtDT(it.time)}</td>
         <td><b>${esc(forms[it.receipt])}</b> <span class="mono muted">${esc(it.receipt)}</span></td>
         <td><span class="kindcell"><svg width="14" height="14" aria-hidden="true">${shapeSVG(k.shape, 7, 7, k.color, 5)}</svg>${k.label}</span></td>
-        <td>${esc(it.title)}${it.appointment ? `<div class="small">Appointment: <b>${fmtDT(it.appointment)}</b></div>` : ""}${it.detail ? `<div class="muted small">${esc(it.detail)}</div>` : ""}</td></tr>`; }).join("") + "</tbody></table>";
+        <td>${esc(it.title)}${it.code ? ` <span class="mono muted">${esc(it.code)}</span>` : ""}${it.appointment ? `<div class="small">Appointment: <b>${fmtDT(it.appointment)}</b></div>` : ""}${it.detail ? `<div class="muted small">${esc(it.detail)}</div>` : ""}</td></tr>`; }).join("") + "</tbody></table>";
   }
   let rz; addEventListener("resize", () => { clearTimeout(rz); rz = setTimeout(() => { if (!$("#tab-timeline").hidden) drawTimeline(); }, 150); });
 
