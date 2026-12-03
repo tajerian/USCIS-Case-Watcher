@@ -7,6 +7,7 @@ your browser. Run it with "Open USCIS Watcher.bat" or:  python app.py
 """
 
 import csv
+import hashlib
 import io
 import json
 import os
@@ -29,13 +30,17 @@ ENV_FILE = APP_DIR / ".env"
 WATCHER = APP_DIR / "uscis_watch.py"
 PAGE = APP_DIR / "app.html"
 PORT = int(os.environ.get("USCIS_APP_PORT", "8787"))
-TASK_NAME = "USCIS watcher"
+# Each folder is an independent watcher: its own scheduled task, registry entry and port.
+FOLDER_ID = hashlib.sha1(os.path.normcase(os.path.realpath(str(APP_DIR))).encode()).hexdigest()[:6]
+_SAFE_DIR = re.sub(r"[^A-Za-z0-9 _.()-]", "", APP_DIR.name).strip()[:40] or "watcher"
+TASK_NAME = f"USCIS watcher - {_SAFE_DIR} {FOLDER_ID}"
+LEGACY_TASK = "USCIS watcher"          # name used by earlier versions (one task for everything)
 SCHTASKS = os.environ.get("USCIS_SCHTASKS", "schtasks")   # overridable for testing
 IS_WINDOWS = os.name == "nt"
 NO_WINDOW = 0x08000000 if IS_WINDOWS else 0               # CREATE_NO_WINDOW
 
 # Fields shown in the Settings tab (anything else already in .env is kept as is).
-FIELDS = ["USCIS_EMAIL", "USCIS_PASSWORD", "GMAIL_ADDRESS", "GMAIL_APP_PASSWORD",
+FIELDS = ["WATCHER_NAME", "USCIS_EMAIL", "USCIS_PASSWORD", "GMAIL_ADDRESS", "GMAIL_APP_PASSWORD",
           "ALERT_TO", "RECEIPT_NUMBERS", "HEADLESS", "CODE_TIMEOUT_SECONDS",
           "CHECK_INTERVAL_MINUTES", "SCHEDULE_MODE", "CHECKPOINTS"]
 DEFAULTS = {"HEADLESS": "true", "CODE_TIMEOUT_SECONDS": "240", "CHECK_INTERVAL_MINUTES": "60",
@@ -121,22 +126,44 @@ def run_cmd(args):
     return r.returncode, (r.stdout + r.stderr).decode(enc, errors="replace").strip()
 
 
-def task_status():
-    if not IS_WINDOWS and SCHTASKS == "schtasks":
-        return {"supported": False, "installed": False}
-    code, out = run_cmd([SCHTASKS, "/Query", "/TN", TASK_NAME, "/V", "/FO", "CSV"])
+def query_task(name):
+    code, out = run_cmd([SCHTASKS, "/Query", "/TN", name, "/V", "/FO", "CSV"])
     if code != 0:
-        return {"supported": True, "installed": False}
+        return None
     rows = [r for r in csv.reader(io.StringIO(out)) if r]
-    if len(rows) < 2:
-        return {"supported": True, "installed": True}
-    row = rows[1]
+    row = rows[1] if len(rows) > 1 else []
     get = lambda i: row[i] if len(row) > i else ""
     # Column positions are fixed even when Windows is not in English.
-    st = {"supported": True, "installed": True, "next_run": get(2), "status": get(3),
-          "last_run": get(5), "last_result": get(6), "command": get(8)}
-    st["old_style"] = "--once" not in st["command"]
-    return st
+    return {"supported": True, "installed": True, "next_run": get(2), "status": get(3),
+            "last_run": get(5), "last_result": get(6), "command": get(8), "task_name": name}
+
+
+def legacy_task_here():
+    """The single task made by earlier versions, if it runs THIS folder's watcher."""
+    t = query_task(LEGACY_TASK)
+    if t and os.path.normcase(str(WATCHER)) in os.path.normcase(t["command"]):
+        return t
+    return None
+
+
+def remove_legacy_task_here():
+    if legacy_task_here():
+        run_cmd([SCHTASKS, "/End", "/TN", LEGACY_TASK])
+        run_cmd([SCHTASKS, "/Delete", "/F", "/TN", LEGACY_TASK])
+
+
+def task_status():
+    if not IS_WINDOWS and SCHTASKS == "schtasks":
+        return {"supported": False, "installed": False, "task_name": TASK_NAME}
+    st = query_task(TASK_NAME)
+    if st:
+        st["old_style"] = "--once" not in st["command"]
+        return st
+    st = legacy_task_here()
+    if st:
+        st["old_style"] = True            # made by an earlier version – "Apply schedule" replaces it
+        return st
+    return {"supported": True, "installed": False, "task_name": TASK_NAME}
 
 
 # ------------------------------------------------------ checkpoint schedule
@@ -226,7 +253,7 @@ def task_xml(times):
     return f"""<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>USCIS case watcher – checks your cases at set times (made by the USCIS Watcher app)</Description>
+    <Description>USCIS Watcher – checks the cases set up in {escape(str(APP_DIR))}</Description>
   </RegistrationInfo>
   <Triggers>{trig}
   </Triggers>
@@ -275,6 +302,7 @@ def task_enable_checkpoints(times):
     code, out = run_cmd([SCHTASKS, "/Create", "/F", "/TN", TASK_NAME, "/XML", str(xml_path)])
     if code != 0:
         raise RuntimeError(f"Windows refused to create the scheduled task: {out}")
+    remove_legacy_task_here()
     run_cmd([SCHTASKS, "/Run", "/TN", TASK_NAME])
 
 
@@ -306,10 +334,12 @@ def task_enable(interval):
                          "/MO", str(interval), "/TR", tr])
     if code != 0:
         raise RuntimeError(f"Windows refused to create the scheduled task: {out}")
+    remove_legacy_task_here()
     run_cmd([SCHTASKS, "/Run", "/TN", TASK_NAME])          # first check right away
 
 
 def task_disable():
+    remove_legacy_task_here()
     run_cmd([SCHTASKS, "/End", "/TN", TASK_NAME])
     code, out = run_cmd([SCHTASKS, "/Delete", "/F", "/TN", TASK_NAME])
     if code != 0 and task_status().get("installed"):
@@ -367,6 +397,7 @@ def overview():
     if (d / "status.json").exists():
         st = load_json(d / "status.json")
     return {"cases": cases, "status": st, "background": task_status(),
+            "name": vals.get("WATCHER_NAME") or APP_DIR.name, "folder": str(APP_DIR),
             "interval": vals.get("CHECK_INTERVAL_MINUTES") or DEFAULTS["CHECK_INTERVAL_MINUTES"],
             "schedule": schedule_info(vals),
             "configured": bool(vals.get("USCIS_EMAIL") and vals.get("GMAIL_APP_PASSWORD") and receipts(vals))}
@@ -464,7 +495,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             if path == "/api/ping":
-                return self._send(200, {"ok": True})
+                return self._send(200, {"ok": True, "app_dir": str(APP_DIR), "port": PORT,
+                                        "name": read_env().get("WATCHER_NAME", "")})
             if path == "/api/settings":
                 vals = read_env()
                 out = {k: vals.get(k, DEFAULTS.get(k, "")) for k in FIELDS}
@@ -531,6 +563,8 @@ def save_settings(new):
     for k in ("USCIS_EMAIL", "USCIS_PASSWORD", "GMAIL_ADDRESS", "GMAIL_APP_PASSWORD", "RECEIPT_NUMBERS"):
         if not vals.get(k):
             errors.append(f"{k} is empty.")
+    if len(vals.get("WATCHER_NAME", "")) > 40:
+        errors.append("Name should be 40 characters or fewer.")
     for k in ("USCIS_EMAIL", "GMAIL_ADDRESS", "ALERT_TO"):
         if vals.get(k) and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", vals[k]):
             errors.append(f"{k} doesn't look like an email address.")
@@ -585,45 +619,117 @@ def set_background(enabled, interval=None, mode=None, checkpoints=None):
     return {"ok": True, "background": task_status()}
 
 
-def already_running():
-    tok_file = data_dir() / "app_token"
-    if not tok_file.exists():
-        return None
-    tok = tok_file.read_text().strip()
+# ------------------------------------------------------------- launcher
+# Each running app leaves its port + key here (one file per folder), so the launcher
+# can reopen the right one. Copies from different folders run side by side.
+STATE_DIR = Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".local" / "state") / "USCISWatcher"
+RUN_FILE = STATE_DIR / f"app_{FOLDER_ID}.json"
+OLD_RUN_FILE = STATE_DIR / "running_app.json"        # used by the previous version
+
+
+def same_dir(a, b):
+    return os.path.normcase(os.path.realpath(str(a))) == os.path.normcase(os.path.realpath(str(b)))
+
+
+def ping(port, token):
+    """Ask a running app who it is. Returns its JSON or None."""
     try:
-        req = urllib.request.Request(f"http://127.0.0.1:{PORT}/api/ping", headers={"X-Token": tok})
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/api/ping", headers={"X-Token": token})
         with urllib.request.urlopen(req, timeout=2) as r:
-            if r.status == 200:
-                return tok
+            return json.loads(r.read() or b"{}") if r.status == 200 else None
+    except Exception:
+        return None
+
+
+def ask_to_quit(port, token):
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/api/quit", data=b"{}", method="POST",
+                                     headers={"X-Token": token, "Content-Type": "application/json"})
+        urllib.request.urlopen(req, timeout=3).read()
     except Exception:
         pass
-    return None
+    for _ in range(30):                      # wait up to ~3 s for the port to free up
+        if ping(port, token) is None:
+            return
+        time.sleep(0.1)
+
+
+def this_folders_apps():
+    """(port, token) of apps that may be running for THIS folder (current or older versions)."""
+    found = []
+    for f in (RUN_FILE, OLD_RUN_FILE):
+        try:
+            info = json.loads(f.read_text(encoding="utf-8"))
+            if same_dir(info.get("app_dir", ""), APP_DIR):
+                found.append((int(info["port"]), info["token"]))
+        except Exception:
+            pass
+    legacy = data_dir() / "app_token"          # written by the first version of this app
+    if legacy.exists():
+        found.append((BASE_PORT, legacy.read_text().strip()))
+    return found
+
+
+def fatal(msg):
+    """Show an error even when started without a console (pythonw)."""
+    if IS_WINDOWS:
+        try:
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(0, msg, "USCIS Watcher", 0x10)
+        except Exception:
+            pass
+    sys.exit(msg)
+
+
+BASE_PORT = PORT
 
 
 def main():
-    global TOKEN
-    url = f"http://127.0.0.1:{PORT}/#key="
-    tok = already_running()
-    if tok:
-        webbrowser.open(url + tok)
-        return
-    try:
-        server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
-    except OSError:
-        sys.exit(f"Port {PORT} is in use by another program. Set USCIS_APP_PORT to another number.")
+    global TOKEN, PORT
+    # 1. Is this folder's app already running?  (Other folders' copies are left alone.)
+    for port, tok in this_folders_apps():
+        info = ping(port, tok)
+        if info is None:
+            continue
+        if info.get("app_dir") and same_dir(info["app_dir"], APP_DIR):
+            webbrowser.open(f"http://127.0.0.1:{port}/#key={tok}")    # already running – just open it
+            return
+        ask_to_quit(port, tok)          # the first version (no folder info) – replace it
+
+    # 2. Start the server on the first free port.
+    server = None
+    for port in range(BASE_PORT, BASE_PORT + 20):
+        try:
+            server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+            break
+        except OSError:
+            continue
+    if server is None:
+        fatal(f"Couldn't start: ports {BASE_PORT}–{BASE_PORT + 19} are all in use.\n\n"
+              "Restart your computer, or close other copies of USCIS Watcher, and try again.")
+    PORT = server.server_address[1]
     TOKEN = secrets.token_urlsafe(24)
-    d = data_dir()
-    d.mkdir(parents=True, exist_ok=True)
-    (d / "app_token").write_text(TOKEN)
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    RUN_FILE.write_text(json.dumps({"port": PORT, "token": TOKEN, "app_dir": str(APP_DIR),
+                                    "pid": os.getpid()}), encoding="utf-8")
+    for old in (data_dir() / "app_token", OLD_RUN_FILE):      # old-style key files
+        try:
+            if old == OLD_RUN_FILE and not same_dir(json.loads(old.read_text())["app_dir"], APP_DIR):
+                continue
+            old.unlink()
+        except Exception:
+            pass
+    url = f"http://127.0.0.1:{PORT}/#key={TOKEN}"
     print(f"USCIS Watcher app running at http://127.0.0.1:{PORT}  (use the Quit button to stop)")
     if not os.environ.get("USCIS_APP_NO_BROWSER"):
-        threading.Timer(0.6, lambda: webbrowser.open(url + TOKEN)).start()
+        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
     try:
         server.serve_forever()
     finally:
         try:
-            (d / "app_token").unlink()
-        except FileNotFoundError:
+            if json.loads(RUN_FILE.read_text(encoding="utf-8")).get("token") == TOKEN:
+                RUN_FILE.unlink()
+        except Exception:
             pass
 
 

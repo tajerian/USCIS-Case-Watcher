@@ -26,6 +26,8 @@ browser lets you set everything up, see your cases, and follow a timeline.
   6 AM–4 PM and every 3 hours the rest of the day
 - **Runs in the background** with Windows Task Scheduler – keeps going after you
   close the app and after a restart; checks missed while the PC slept run when it wakes
+- **Several people** – one folder per person, each with its own account, schedule and alerts,
+  all running at the same time
 - **Everything stays on your computer** – no server, no third-party service
 
 | Timeline | Check points |
@@ -74,6 +76,22 @@ failing (e.g. you changed your password), you'll get an email after 3 failures
 in a row.
 
 ![Settings](docs/settings-dark.png)
+
+## Tracking several people's cases
+
+Make one copy of the folder per person – e.g. `USCIS Watcher\Jane` and
+`USCIS Watcher\Sam` – and set each one up separately in its own app
+(**Open USCIS Watcher.bat** inside that folder). Each copy is completely independent:
+
+- its own settings, myUSCIS login, Gmail, receipt numbers and case history
+- its own address (`127.0.0.1:8787`, `:8788`, …) so several apps can be open at once
+- its own Windows scheduled task (`USCIS watcher - <folder name> <id>`), so turning
+  background checks on or off in one copy never affects another
+- set **Settings → Name for this watcher** – the name appears in the app's header,
+  the browser tab, and on every email subject, e.g. `[Sam] USCIS case changed: …`
+
+Use a different Gmail account for each person if possible, so verification codes
+can never get mixed up when two copies sign in at the same moment.
 
 ## How it works
 

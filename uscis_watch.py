@@ -41,6 +41,7 @@ USCIS_PASSWORD = os.environ.get("USCIS_PASSWORD", "")
 GMAIL_ADDRESS = os.environ.get("GMAIL_ADDRESS", "")
 GMAIL_APP_PASSWORD = os.environ.get("GMAIL_APP_PASSWORD", "").replace(" ", "")
 ALERT_TO = os.environ.get("ALERT_TO") or GMAIL_ADDRESS
+WATCHER_NAME = os.environ.get("WATCHER_NAME", "").strip()   # e.g. whose cases these are
 # One or more receipt numbers, separated by commas or spaces.
 RECEIPTS = [r.upper() for r in re.split(r"[,\s]+", os.environ.get("RECEIPT_NUMBERS")
                                          or os.environ.get("RECEIPT_NUMBER") or "") if r]
@@ -140,6 +141,9 @@ def wait_for_uscis_code(since_uid, timeout=CODE_TIMEOUT_S):
 
 
 def send_alert(subject, body):
+    if WATCHER_NAME:
+        subject = f"[{WATCHER_NAME}] {subject}"
+        body = f"Watcher: {WATCHER_NAME}\n\n{body}"
     msg = EmailMessage()
     msg["From"] = GMAIL_ADDRESS
     msg["To"] = ALERT_TO

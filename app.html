@@ -48,6 +48,8 @@
   header { background: var(--surface-1); border-bottom: 1px solid var(--border); }
   .bar { max-width: 1080px; margin: 0 auto; padding: 14px 24px 0; display: flex; align-items: center; gap: 16px; }
   .brand { font-weight: 600; font-size: 17px; letter-spacing: -.01em; }
+  #hdr-name:not(:empty)::before { content: " · "; color: var(--text-muted); font-weight: 400; }
+  #hdr-name { color: var(--accent); }
   .brand small { color: var(--text-secondary); font-weight: 400; margin-left: 8px; font-size: 13px; }
   .spacer { flex: 1; }
   #theme-btn { display: inline-flex; align-items: center; gap: 6px; }
@@ -155,7 +157,7 @@
 <body>
 <header>
   <div class="bar">
-    <div class="brand">USCIS Watcher <small id="hdr-cases"></small></div>
+    <div class="brand">USCIS Watcher<span id="hdr-name"></span> <small id="hdr-cases"></small></div>
     <div class="spacer"></div>
     <span id="hdr-bg" class="pill">…</span>
     <button class="btn" id="theme-btn" type="button"></button>
@@ -229,6 +231,8 @@
       <div class="grid2">
         <fieldset class="card">
           <legend>Cases</legend>
+          <label class="f"><span>Name for this watcher <span class="muted">(whose cases – shown in the app and on email subjects)</span></span>
+            <input type="text" name="WATCHER_NAME" maxlength="40" placeholder="e.g. Jane"></label>
           <label class="f"><span>Receipt numbers</span><textarea name="RECEIPT_NUMBERS" rows="2" class="mono"></textarea>
             <div class="hint">Separate with commas, e.g. IOE1234567890, IOE1234567891</div></label>
         </fieldset>
@@ -303,12 +307,19 @@
   const m = location.hash.match(/key=([\w-]+)/);
   if (m) { sessionStorage.setItem("key", m[1]); history.replaceState(null, "", location.pathname); }
   const KEY = sessionStorage.getItem("key") || "";
+  let staleShown = false;
 
   async function api(path, body) {
     const opt = { headers: { "X-Token": KEY } };
     if (body !== undefined) { opt.method = "POST"; opt.headers["Content-Type"] = "application/json"; opt.body = JSON.stringify(body); }
     const r = await fetch(path, opt);
     const j = await r.json().catch(() => ({}));
+    if (r.status === 403 && !staleShown) {
+      staleShown = true;
+      document.querySelector("main").insertAdjacentHTML("afterbegin",
+        '<div class="msg show err" style="margin:0 0 16px">This tab is connected to an app that has since restarted. ' +
+        '<b>Close this tab and double-click “Open USCIS Watcher.bat”</b> to open a fresh one.</div>');
+    }
     if (!r.ok) throw new Error(j.error || r.statusText);
     return j;
   }
@@ -378,6 +389,8 @@
     }
     $("#not-configured").style.display = OV.configured ? "none" : "";
     $("#hdr-cases").textContent = OV.cases.map(c => c.formType || c.receiptNumber).join(" · ");
+    $("#hdr-name").textContent = OV.name || "";
+    document.title = (OV.name ? OV.name + " – " : "") + "USCIS Watcher";
     $("#cases").innerHTML = OV.cases.map(caseCard).join("") ||
       (OV.configured ? "" : "");
     renderBackground();
@@ -534,6 +547,7 @@
     $("#bg-details").innerHTML = on ? `
       <dt>Next check</dt><dd>${esc(bg.next_run || "—")}</dd>
       <dt>Last check</dt><dd>${esc(bg.last_run || "—")}</dd>
+      <dt>Windows task</dt><dd class="small">${esc(bg.task_name || "")}</dd>
       <dt>Task state</dt><dd>${esc(bg.status || "—")}${bg.last_result && bg.last_result !== "0" ? ` <span class="muted">(last result ${esc(bg.last_result)})</span>` : ""}</dd>
       ${bg.old_style ? '<dt></dt><dd style="color:var(--critical-ink)">This task was made by the older setup. Press “Apply schedule” to update it.</dd>' : ""}` : "";
   }
@@ -587,7 +601,7 @@
   $("#settings-form").onsubmit = async e => {
     e.preventDefault();
     const f = e.target, values = {};
-    for (const k of ["USCIS_EMAIL", "USCIS_PASSWORD", "GMAIL_ADDRESS", "GMAIL_APP_PASSWORD", "ALERT_TO", "RECEIPT_NUMBERS", "CODE_TIMEOUT_SECONDS"])
+    for (const k of ["WATCHER_NAME", "USCIS_EMAIL", "USCIS_PASSWORD", "GMAIL_ADDRESS", "GMAIL_APP_PASSWORD", "ALERT_TO", "RECEIPT_NUMBERS", "CODE_TIMEOUT_SECONDS"])
       values[k] = f.elements[k].value;
     values.HEADLESS = $("#show-browser").checked ? "false" : "true";
     try {
