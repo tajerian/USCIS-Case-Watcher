@@ -1,0 +1,13 @@
+# Secrets – never commit
+.env
+*.env
+!.env.example
+
+# Your case data, saved sign-in, logs and screenshots
+data/
+
+# Python
+__pycache__/
+*.pyc
+venv/
+.venv/
